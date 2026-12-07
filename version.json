@@ -1,9 +1,12 @@
 {
-  "version": "0.296.3",
-  "notes": "Тестовая версия для проверки автообновления. Торговая логика и структура истории не менялись.",
+  "version": "0.296.4",
+  "notes": "Проверенная версия Activity Scanner. Finviz встроен в интерфейс; переключение между Finviz и графиками работает.",
   "python": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.3/activity_scanner.py",
-    "sha256": "4ddcc8cc8e0b9830b166e8f599fb157ba648b8da6e5b7a1eba4a31401ee060b8"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.4/activity_scanner.py",
+    "sha256": "0fea2bc5b4215b782d77fd74eb28cd55054d7eae79ab18ea7c145570c03d9d26"
   },
-  "windows": null
+  "windows": {
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.4/ActivityScanner.exe",
+    "sha256": "1f4e25c0c180bf949967bc8fe2513444aa2e27dba494b380924afa0897d6706e"
+  }
 }
