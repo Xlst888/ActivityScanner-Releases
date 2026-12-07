@@ -1,12 +1,9 @@
 {
   "version": "0.296.5",
-  "notes": "Проверенная версия Activity Scanner. Finviz встроен в интерфейс; переключение между Finviz и графиками работает.",
+  "notes": "Windows EXE v0.296.4 и v0.296.5 отозваны из канала обновления из-за повторного запуска процессов. Не запускайте эти EXE. Python-канал оставлен.",
   "python": {
     "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.5/activity_scanner.py",
     "sha256": "3e47500a9fa5c78427dc5d083dc27ff6fff97210095a1a99dd8e4dddca05485e"
   },
-  "windows": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.5/ActivityScanner.exe",
-    "sha256": "f438f6bb45a9acbeb25ae1b11aa85399a424b1a66d3acfc363def00b42eae46a"
-  }
+  "windows": null
 }
