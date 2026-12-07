@@ -104,7 +104,7 @@ def _dpapi_crypt(data, decrypt=False):
         kernel.LocalFree(ctypes.cast(output.pbData, ctypes.c_void_p))
 
 BASE='https://fapi.binance.com'; BG='#0b1017'; PANEL='#111923'; FG='#eef3fa'; UP='#00c9a7'; DOWN='#f05260'; GRID='#263342'
-APP_VERSION = '0.296.4'
+APP_VERSION = '0.296.5'
 APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ActivityScanner'
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -5749,7 +5749,18 @@ class USChartSlot:
                 import tempfile
                 self._tv_folder=Path(tempfile.mkdtemp(prefix='activity_tv_'))
                 self._tv_title='ACTIVITY_TV_'+self._tv_folder.name
-                self._tv_proc=_start_helper([sys.executable,str(Path(__file__).resolve()),'--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid())],creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                if getattr(sys,'frozen',False):
+                    # A frozen PyInstaller EXE must receive the helper flag directly.
+                    # Passing the extracted .py path makes the EXE start a second main window.
+                    helper_args=[sys.executable,'--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid())]
+                    helper_env=os.environ.copy()
+                    for env_key in list(helper_env):
+                        if env_key.startswith('_PYI_') or env_key=='_MEIPASS2':
+                            helper_env.pop(env_key,None)
+                else:
+                    helper_args=[sys.executable,str(Path(__file__).resolve()),'--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid())]
+                    helper_env=None
+                self._tv_proc=_start_helper(helper_args,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),env=helper_env)
                 self._tv_payload=None; self._draw_us_chart()
             if self._tv_proc is not None:
                 u=ctypes.windll.user32; H=ctypes.wintypes.HWND
