@@ -1,9 +1,9 @@
 {
-  "version": "0.296.2",
-  "notes": "Исправлена проверка обновлений: версия и файлы берутся из version.json на GitHub без обращения к GitHub REST API. SHA-256 проверка сохранена.",
+  "version": "0.296.3",
+  "notes": "Тестовая версия для проверки автообновления. Торговая логика и структура истории не менялись.",
   "python": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.2/activity_scanner.py",
-    "sha256": "31969efa67394af77c594310d8e410819475d311ae9fe03aed3ba1a57c6c6907"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.3/activity_scanner.py",
+    "sha256": "4ddcc8cc8e0b9830b166e8f599fb157ba648b8da6e5b7a1eba4a31401ee060b8"
   },
   "windows": null
 }
