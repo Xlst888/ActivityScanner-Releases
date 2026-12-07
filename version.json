@@ -1,12 +1,12 @@
 {
-  "version": "0.296.4",
+  "version": "0.296.5",
   "notes": "Проверенная версия Activity Scanner. Finviz встроен в интерфейс; переключение между Finviz и графиками работает.",
   "python": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.4/activity_scanner.py",
-    "sha256": "0fea2bc5b4215b782d77fd74eb28cd55054d7eae79ab18ea7c145570c03d9d26"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.5/activity_scanner.py",
+    "sha256": "3e47500a9fa5c78427dc5d083dc27ff6fff97210095a1a99dd8e4dddca05485e"
   },
   "windows": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.4/ActivityScanner.exe",
-    "sha256": "1f4e25c0c180bf949967bc8fe2513444aa2e27dba494b380924afa0897d6706e"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.5/ActivityScanner.exe",
+    "sha256": "f438f6bb45a9acbeb25ae1b11aa85399a424b1a66d3acfc363def00b42eae46a"
   }
 }
