@@ -155,9 +155,112 @@ def _dpapi_crypt(data, decrypt=False):
         kernel.LocalFree(ctypes.cast(output.pbData, ctypes.c_void_p))
 
 BASE='https://fapi.binance.com'; BG='#0b1017'; PANEL='#111923'; FG='#eef3fa'; UP='#00c9a7'; DOWN='#f05260'; GRID='#263342'
-APP_VERSION = '0.296.9'
+APP_VERSION = '0.296.10'
 APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ActivityScanner'
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# Update only exact public release assets from the configured repository.
+# The raw manifest is the approved channel, not the latest unverified release.
+def _approved_update_asset(manifest, platform_key):
+    if not isinstance(manifest, dict):
+        raise ValueError('Некорректный version.json.')
+    version = str(manifest.get('version', '')).strip()
+    if not re.fullmatch(r'v?\d+\.\d+\.\d+', version):
+        raise ValueError('Некорректный номер версии в version.json.')
+    tag = version.lstrip('v')
+    if platform_key not in ('windows', 'python'):
+        raise ValueError('Неизвестный канал обновлений.')
+    info = manifest.get(platform_key)
+    if not isinstance(info, dict):
+        raise RuntimeError(f'Обновление {tag} для этого канала пока не разрешено.')
+    name = GITHUB_EXE_ASSET if platform_key == 'windows' else GITHUB_ASSET
+    url = f'https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v{tag}/{name}'
+    if str(info.get('url', '')).strip() != url:
+        raise ValueError('Неожиданный адрес файла обновления. Установка отменена.')
+    digest = str(info.get('sha256', '')).strip().lower()
+    if digest.startswith('sha256:'):
+        digest = digest[7:]
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('Нет корректной контрольной суммы SHA256. Установка отменена.')
+    return tag, {'name': name, 'browser_download_url': url, 'digest': 'sha256:'+digest}
+
+
+def _verify_update_payload(data, asset, frozen):
+    expected = str(asset.get('digest', '')).lower()
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', expected):
+        raise ValueError('Обязательная контрольная сумма SHA256 отсутствует.')
+    if not isinstance(data, bytes) or len(data)<1000:
+        raise ValueError('Файл обновления пуст или неполный.')
+    if hashlib.sha256(data).hexdigest() != expected[7:]:
+        raise ValueError('Контрольная сумма файла обновления не совпала. Установка отменена.')
+    if frozen:
+        if data[:2] != b'MZ' or len(data)<64:
+            raise ValueError('Файл обновления не является Windows EXE.')
+        pe = int.from_bytes(data[60:64], 'little')
+        if pe<64 or pe+24>len(data) or data[pe:pe+4]!=b'PE\x00\x00':
+            raise ValueError('Некорректный заголовок Windows EXE.')
+    else:
+        compile(data, GITHUB_ASSET, 'exec')
+    return expected[7:]
+
+
+def _windows_update_script(target, candidate, backup, digest, log, old_pid):
+    """One external transaction; never relaunch from a retry loop."""
+    def quote(value):
+        return "'" + str(value).replace("'", "''") + "'"
+    return "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        f"$target = {quote(target)}",
+        f"$candidate = {quote(candidate)}",
+        f"$backup = {quote(backup)}",
+        f"$expected = {quote(digest)}",
+        f"$log = {quote(log)}",
+        f"$oldPid = {int(old_pid)}",
+        "$processName = [IO.Path]::GetFileNameWithoutExtension($target)",
+        "function Log([string]$message) { Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) -Encoding UTF8 }",
+        "function Check-Hash([string]$path) { if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'SHA256 mismatch' } }",
+        "try {",
+        "  Log 'Waiting for all scanner processes to exit'",
+        "  $deadline = (Get-Date).AddSeconds(120)",
+        "  do {",
+        "    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $oldPid -or $_.ProcessName -eq $processName })",
+        "    if ($running.Count -eq 0) { break }",
+        "    if ((Get-Date) -ge $deadline) { throw 'Scanner still running; original EXE left unchanged' }",
+        "    Start-Sleep -Milliseconds 500",
+        "  } while ($true)",
+        "  Check-Hash $candidate",
+        "  if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Original EXE missing' }",
+        "  if (Test-Path -LiteralPath $backup) { throw 'Backup path already exists' }",
+        "  # Atomic same-volume replacement, retaining the original executable.",
+        "  [IO.File]::Replace($candidate, $target, $backup)",
+        "  try { Check-Hash $target } catch {",
+        "    [IO.File]::Replace($backup, $target, $candidate)",
+        "    throw 'Installed file hash mismatch; original restored'",
+        "  }",
+        "  Log 'Replacement verified; launching once'",
+        "  Remove-Item Env:ACTIVITY_SCANNER_HELPER -ErrorAction SilentlyContinue",
+        "  Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' } | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) -ErrorAction SilentlyContinue }",
+        "  $env:PYINSTALLER_RESET_ENVIRONMENT = '1'",
+        "  Start-Process -FilePath $target -WorkingDirectory ([IO.Path]::GetDirectoryName($target)) -ErrorAction Stop",
+        "  Log 'Restart requested; previous EXE retained in backup'",
+        "} catch {",
+        "  Log ('ERROR: ' + $_.Exception.Message)",
+        "  # Never start another copy on error; leave files for manual recovery.",
+        "  exit 1",
+        "}",
+        "exit 0",
+        "",
+    ])
+
+
+def _external_update_environment():
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith('_PYI_') or key in ('ACTIVITY_SCANNER_HELPER','PYINSTALLER_RESET_ENVIRONMENT'):
+            env.pop(key, None)
+    return env
+
 
 def _migrate_legacy_file(legacy, destination):
     """Copy old beside-program settings into LocalAppData without deleting originals."""
@@ -2446,7 +2549,7 @@ class App:
         tk.Label(
             frame,
             text=("Activity Scanner проверяет опубликованные версии в GitHub.\n"
-                  "Персональный токен не требуется. Здесь публикуются только файлы обновлений и заметки к релизам."),
+                  "Персональный токен не требуется. Установка только после подтверждения и проверки SHA256; предыдущая версия сохраняется."),
             bg=PANEL, fg="#a5b6ca", justify="left", wraplength=430,
             font=("Segoe UI", 9)
         ).pack(anchor="w", pady=(0, 10))
@@ -2476,152 +2579,154 @@ class App:
         nums = (nums + [0, 0, 0, 0])[:4]
         return tuple(nums)
 
+    def _update_ui(self, callback):
+        if getattr(self, '_closing', False):
+            return
+        try:
+            self.window.after(0, callback)
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def _update_finished(self, message=None, error=False, silent=False):
+        self._update_busy = False
+        if message and not silent and not getattr(self, '_closing', False):
+            show = messagebox.showerror if error else messagebox.showinfo
+            show('Activity Scanner — обновление', message, parent=self.window)
+
     def check_for_updates(self, silent=False):
-        """Check a small raw-GitHub manifest; do not consume GitHub REST API quota."""
+        """One check/download at a time; user consent is required to install."""
+        if getattr(self, '_closing', False):
+            return
+        if getattr(self, '_update_busy', False):
+            if not silent:
+                messagebox.showinfo('Обновление', 'Проверка или загрузка уже выполняется.', parent=self.window)
+            return
+        self._update_busy = True
         def worker():
             try:
                 request = urllib.request.Request(
                     GITHUB_MANIFEST_URL,
-                    headers={
-                        "User-Agent": "ActivityScanner-Updater/1.1",
-                        "Accept": "application/json",
-                        "Cache-Control": "no-cache",
-                        "Pragma": "no-cache",
-                    },
-                )
+                    headers={'User-Agent':'ActivityScanner-Updater/1.2', 'Accept':'application/json',
+                             'Cache-Control':'no-cache','Pragma':'no-cache'})
                 with urllib.request.urlopen(request, timeout=25) as response:
-                    manifest = json.loads(response.read().decode("utf-8-sig"))
-
-                tag = str(manifest.get("version", "")).strip()
-                if not tag:
-                    raise RuntimeError("В version.json отсутствует номер версии.")
+                    raw = response.read(65537)
+                if len(raw)>65536:
+                    raise ValueError('Слишком большой version.json.')
+                manifest = json.loads(raw.decode('utf-8-sig'))
+                if not isinstance(manifest, dict):
+                    raise ValueError('Некорректный version.json.')
+                tag = str(manifest.get('version', '')).strip()
+                if not re.fullmatch(r'v?\d+\.\d+\.\d+', tag):
+                    raise ValueError('Некорректный номер версии.')
                 if self._version_tuple(tag) <= self._version_tuple(APP_VERSION):
-                    if not silent:
-                        self.window.after(0, lambda: messagebox.showinfo(
-                            "Activity Scanner", f"Установлена последняя версия ({APP_VERSION})."))
+                    self._update_ui(lambda: self._update_finished(
+                        f'Установлена последняя версия ({APP_VERSION}).', silent=silent))
                     return
-
-                platform_key = "windows" if getattr(sys, "frozen", False) else "python"
-                info = manifest.get(platform_key)
-                if not isinstance(info, dict) or not info.get("url"):
-                    platform_name = "Windows EXE" if platform_key == "windows" else "Python"
-                    raise RuntimeError(f"Для версии {tag} пока не опубликован файл обновления ({platform_name}).")
-
-                expected_digest = str(info.get("sha256") or "").strip().lower()
-                if expected_digest and not expected_digest.startswith("sha256:"):
-                    expected_digest = "sha256:" + expected_digest
-                asset = {
-                    "name": GITHUB_EXE_ASSET if platform_key == "windows" else GITHUB_ASSET,
-                    "browser_download_url": str(info["url"]).strip(),
-                    "digest": expected_digest,
-                }
-                notes = str(manifest.get("notes") or "Новая версия Activity Scanner.")[:1200]
-
+                platform_key = 'windows' if getattr(sys,'frozen',False) else 'python'
+                tag, asset = _approved_update_asset(manifest, platform_key)
+                notes = str(manifest.get('notes') or 'Новая версия Activity Scanner.')[:1200]
                 def ask_install():
-                    if messagebox.askyesno(
-                        "Доступно обновление",
-                        f"Доступна версия {tag}. Текущая версия: {APP_VERSION}.\n\n"
-                        f"{notes}\n\nСкачать и перезапустить программу?"
-                    ):
-                        threading.Thread(
-                            target=self._download_and_install_release,
-                            args=(asset, None, tag), daemon=True
-                        ).start()
-                self.window.after(0, ask_install)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    msg = "Файл version.json не найден в канале обновлений GitHub."
-                elif exc.code in (403, 429):
-                    msg = "GitHub временно не отдаёт файл обновлений. Попробуй проверить позже."
-                else:
-                    msg = f"GitHub HTTP {exc.code}: не удалось проверить обновления."
-                if not silent:
-                    self.window.after(0, lambda m=msg: messagebox.showwarning("Проверка обновлений", m))
+                    if getattr(self,'_closing',False):
+                        self._update_busy = False
+                        return
+                    if messagebox.askyesno('Доступно обновление',
+                        f'Доступна версия {tag}. Текущая версия: {APP_VERSION}.\n\n{notes}\n\n'
+                        'Скачать проверенный файл, сохранить резервную копию и установить обновление?',
+                        parent=self.window):
+                        threading.Thread(target=self._download_and_install_release,
+                                         args=(asset,None,tag),daemon=True).start()
+                    else:
+                        self._update_busy = False
+                self._update_ui(ask_install)
             except Exception as exc:
-                if not silent:
-                    self.window.after(0, lambda e=str(exc): messagebox.showerror("Проверка обновлений", e))
-        threading.Thread(target=worker, daemon=True).start()
+                self._update_ui(lambda e=str(exc):self._update_finished(e,error=True,silent=silent))
+        threading.Thread(target=worker,daemon=True).start()
 
-    def _download_and_install_release(self, asset, token=None, tag=""):
+    def _download_and_install_release(self, asset, token=None, tag=''):
+        """Stage and verify off the UI thread; commit only after consent and clean shutdown."""
+        staging = None
         try:
-            asset_url = asset.get("url") or asset.get("browser_download_url") or ""
-            if not asset_url:
-                raise RuntimeError("В релизе отсутствует ссылка на файл обновления.")
-            with self._github_request(asset_url, token,
-                                      accept="application/octet-stream", timeout=90) as response:
-                data = response.read()
-            if not data or len(data) < 1000:
-                raise RuntimeError("GitHub вернул пустой или неполный файл обновления.")
-            # GitHub now exposes SHA-256 digests for release assets. Verify them
-            # whenever present; older releases without a digest remain supported.
-            expected_digest = str(asset.get("digest") or "").strip().lower()
-            if expected_digest.startswith("sha256:"):
-                actual_digest = hashlib.sha256(data).hexdigest()
-                if actual_digest != expected_digest.split(":", 1)[1]:
-                    raise RuntimeError("Контрольная сумма файла обновления не совпала. Установка отменена.")
-            if getattr(sys, "frozen", False):
-                # Windows cannot replace a running EXE. Use a hidden PowerShell
-                # helper that waits for this process to exit, swaps the file, and relaunches.
-                target = Path(sys.executable).resolve()
-                temp = target.with_name(target.stem + ".update.exe")
-                script = target.with_name("activity_scanner_update.ps1")
-                temp.write_bytes(data)
-                pid = os.getpid()
-
-                def _ps_quote(value):
-                    return "'" + str(value).replace("'", "''") + "'"
-
-                ps_script = "\n".join([
-                    "$ErrorActionPreference = 'Stop'",
-                    f"$oldPid = {pid}",
-                    f"$target = {_ps_quote(target)}",
-                    f"$temp = {_ps_quote(temp)}",
-                    f"$workDir = {_ps_quote(target.parent)}",
-                    "Wait-Process -Id $oldPid -ErrorAction SilentlyContinue",
-                    "for ($attempt = 0; $attempt -lt 30; $attempt++) {",
-                    "  try {",
-                    "    Move-Item -LiteralPath $temp -Destination $target -Force -ErrorAction Stop",
-                    "    if (Test-Path -LiteralPath $target) {",
-                    "      $env:PYINSTALLER_RESET_ENVIRONMENT = '1'",
-                    "      Start-Process -FilePath $target -WorkingDirectory $workDir",
-                    "      break",
-                    "    }",
-                    "  } catch { Start-Sleep -Milliseconds 500 }",
-                    "}",
-                    "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
-                ])
-                script.write_text(ps_script, encoding="utf-8")
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.Popen(
-                    ["powershell.exe", "-NoProfile", "-NonInteractive",
-                     "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                     "-File", str(script)],
-                    cwd=str(target.parent), creationflags=flags, close_fds=True
-                )
-                self.window.after(150, self._on_close_app)
+            frozen = bool(getattr(sys,'frozen',False))
+            # Revalidate the exact release URL and digest before any download.
+            platform_key = 'windows' if frozen else 'python'
+            _, asset = _approved_update_asset({'version':tag, platform_key:{
+                'url':asset.get('browser_download_url'), 'sha256':asset.get('digest')}},platform_key)
+            if self._version_tuple(tag)<=self._version_tuple(APP_VERSION):
+                raise ValueError('Установка старой или текущей версии запрещена.')
+            limit = (150 if frozen else 10)*1024*1024
+            with self._github_request(asset['browser_download_url'], None,
+                                      accept='application/octet-stream',timeout=90) as response:
+                data = response.read(limit+1)
+            if len(data)>limit:
+                raise ValueError('Файл обновления превышает допустимый размер.')
+            digest = _verify_update_payload(data,asset,frozen)
+            target = Path(sys.executable if frozen else __file__).resolve()
+            import tempfile
+            # Same filesystem as the target, so the final replacement can be atomic.
+            staging = Path(tempfile.mkdtemp(prefix='.as-update-',dir=str(target.parent)))
+            candidate = staging/'candidate.bin'
+            candidate.write_bytes(data)
+            if hashlib.sha256(candidate.read_bytes()).hexdigest()!=digest:
+                raise ValueError('Ошибка проверки записанного файла.')
+            backup = staging/(target.name+'.previous')
+            if frozen:
+                script = staging/'install.ps1'
+                log = APP_DATA_DIR/'update_v296_10.log'
+                script.write_text(_windows_update_script(target,candidate,backup,digest,log,os.getpid()),encoding='utf-8-sig')
+                def handoff():
+                    if getattr(self,'_closing',False):
+                        shutil.rmtree(staging,ignore_errors=True)
+                        self._update_busy=False
+                        return
+                    try:
+                        # PyInstaller modifies the DLL search path. Do not pass it to PowerShell.
+                        ps = Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'
+                        if not ps.is_file():
+                            raise RuntimeError('Windows PowerShell не найден.')
+                        k=ctypes.WinDLL('kernel32',use_last_error=True)
+                        k.SetDllDirectoryW.argtypes=[ctypes.wintypes.LPCWSTR]
+                        k.SetDllDirectoryW.restype=ctypes.wintypes.BOOL
+                        if not k.SetDllDirectoryW(None):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        try:
+                            subprocess.Popen([str(ps),'-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+                                              '-WindowStyle','Hidden','-File',str(script)],
+                                             cwd=str(target.parent),env=_external_update_environment(),
+                                             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),close_fds=True)
+                        finally:
+                            bundle=getattr(sys,'_MEIPASS',None)
+                            if bundle:
+                                k.SetDllDirectoryW(str(bundle))
+                    except Exception as exc:
+                        shutil.rmtree(staging,ignore_errors=True)
+                        self._update_finished(f'Не удалось запустить установщик:\n{exc}',error=True)
+                        return
+                    # No new app launch in this process; helper waits until it and
+                    # the PyInstaller parent/other same-name processes have exited.
+                    self._on_close_app()
+                self._update_ui(handoff)
             else:
-                # Source-script installations can safely replace the .py file directly.
-                compile(data, GITHUB_ASSET, "exec")
-                target = Path(__file__).resolve()
-                temp = target.with_suffix(target.suffix + ".update")
-                backup = target.with_suffix(target.suffix + ".backup")
-                temp.write_bytes(data)
-                backup.write_bytes(target.read_bytes())
-                os.replace(temp, target)
-                subprocess.Popen([sys.executable, str(target)], cwd=str(target.parent))
-                self.window.after(150, self._on_close_app)
+                def install_source():
+                    if getattr(self,'_closing',False):
+                        shutil.rmtree(staging,ignore_errors=True)
+                        self._update_busy=False
+                        return
+                    try:
+                        shutil.copy2(target,backup)
+                        os.replace(candidate,target)
+                    except Exception as exc:
+                        self._update_finished(f'Не удалось установить Python-обновление:\n{exc}',error=True)
+                        return
+                    messagebox.showinfo('Обновление',
+                        'Python-файл обновлён. Программа закроется. Запусти её снова обычным способом.',
+                        parent=self.window)
+                    self._on_close_app()
+                self._update_ui(install_source)
         except Exception as exc:
-            try:
-                if 'backup' in locals() and backup.exists() and 'target' in locals() and target.exists():
-                    # Restore only if the replacement appears to be incomplete.
-                    compile(target.read_bytes(), str(target), "exec")
-            except Exception:
-                try:
-                    os.replace(backup, target)
-                except Exception:
-                    pass
-            self.window.after(0, lambda e=str(exc): messagebox.showerror(
-                "Установка обновления", f"Не удалось установить {tag}:\n{e}"))
+            if staging is not None:
+                shutil.rmtree(staging,ignore_errors=True)
+            self._update_ui(lambda e=str(exc):self._update_finished(
+                f'Не удалось установить {tag}:\n{e}',error=True))
 
     @staticmethod
     def _format_premarket_turnover(value):
@@ -3249,8 +3354,8 @@ class App:
 
     def _build_us_scanner_workspace(self, parent):
         nav=tk.Frame(parent,bg=PANEL); nav.pack(fill='x',pady=(0,5))
-        self._scanner_view=tk.StringVar(value='scanner')
-        for key,label in (('scanner','US Scanner'),('watch','Watchlist')):
+        self._scanner_view=tk.StringVar(value='watch')
+        for key,label in (('watch','Watchlist'),('scanner','US Scanner')):
             USControl(nav,text=label,width=125,height=30,kind='layout',variable=self._scanner_view,
                       value=key,command=lambda k=key:self._show_scanner_view(k)).pack(side='left',padx=(0,4))
         self._scanner_panel=tk.Frame(parent,bg=PANEL)
@@ -3285,7 +3390,7 @@ class App:
             head.pack(fill='x'); self._rank_headers[direction]=head
             tree=RankTable(frame,self._rank_open_symbol,self._rank_add_watch)
             tree.pack(fill='both',expand=True); self._rank_trees[direction]=tree
-        self._show_scanner_view('scanner')
+        self._show_scanner_view('watch')
 
     def _show_scanner_view(self,key):
         self._scanner_view.set(key)
@@ -5968,7 +6073,7 @@ if __name__=='__main__':
                 try:
                     import traceback
                     frames = sys._current_frames()
-                    with (APP_DATA_DIR / 'shutdown_v296_9.log').open('a', encoding='utf-8') as log:
+                    with (APP_DATA_DIR / 'shutdown_v296_10.log').open('a', encoding='utf-8') as log:
                         log.write(f'\n{datetime.now().isoformat()} {stage} pid={os.getpid()}\n')
                         for thread in threading.enumerate():
                             log.write(f'{thread.name} daemon={thread.daemon} ident={thread.ident}\n')
