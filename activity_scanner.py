@@ -1,3 +1,8 @@
+# PyInstaller workers must be dispatched before GUI or third-party imports.
+if __name__ == '__main__':
+    import multiprocessing
+    multiprocessing.freeze_support()
+
 import importlib.util
 import tkinter as tk
 from tkinter import ttk
@@ -69,6 +74,52 @@ def _start_helper(*args, **kwargs):
         if proc is not None: _stop_helper(proc)
         raise
 
+def _helper_command(*args):
+    """Build the correct command for both source and frozen workers."""
+    env = os.environ.copy()
+    env['ACTIVITY_SCANNER_HELPER'] = '1'
+    if getattr(sys, 'frozen', False):
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        return [sys.executable, *args], env
+    return [sys.executable, str(Path(__file__).resolve()), *args], env
+
+
+def _startup_mode(args, helper=False):
+    """Do not turn unrecognized helper arguments into main windows."""
+    if not args:
+        return 'reject' if helper else 'main'
+    if args[0] == '--tv-helper' and len(args) in (4, 5):
+        if args[1] and args[2] and args[3].isdigit() and (len(args)==4 or args[4] in ('stocks','crypto')):
+            return 'tv'
+    if args[0] == '--finviz-helper' and len(args)==3:
+        return 'finviz'
+    if args[0] == '--build-self-test' and len(args)==2:
+        return 'test'
+    return 'reject'
+
+
+def _acquire_main_mutex():
+    """Only one frozen main UI per Windows session; helpers bypass this lock."""
+    if os.name != 'nt' or not getattr(sys,'frozen',False):
+        return True
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    W = ctypes.wintypes
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, W.BOOL, W.LPCWSTR]
+    k.CreateMutexW.restype = W.HANDLE
+    k.CloseHandle.argtypes = [W.HANDLE]
+    k.CloseHandle.restype = W.BOOL
+    ctypes.set_last_error(0)
+    handle = k.CreateMutexW(None, False, 'Local\\ActivityScanner_MainWindow')
+    error = ctypes.get_last_error()
+    if not handle:
+        return False
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        k.CloseHandle(handle)
+        return False
+    atexit.register(k.CloseHandle, handle)
+    return True
+
+
 def _stop_all_helpers():
     for proc in list(_helper_jobs): _stop_helper(proc)
 
@@ -104,7 +155,7 @@ def _dpapi_crypt(data, decrypt=False):
         kernel.LocalFree(ctypes.cast(output.pbData, ctypes.c_void_p))
 
 BASE='https://fapi.binance.com'; BG='#0b1017'; PANEL='#111923'; FG='#eef3fa'; UP='#00c9a7'; DOWN='#f05260'; GRID='#263342'
-APP_VERSION = '0.296.5'
+APP_VERSION = '0.296.9'
 APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ActivityScanner'
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -354,8 +405,26 @@ def yahoo_finance_market_overview(symbols=("SPY", "QQQ", "DIA")):
 
 
 
+_opend_shutdown = threading.Event()
+
+
+def _require_opend(host="127.0.0.1", port=11111):
+    """Avoid starting SDK threads when the local quote service is unavailable."""
+    import socket
+    if _opend_shutdown.is_set():
+        raise RuntimeError("Activity Scanner завершает работу")
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.75):
+            pass
+    except OSError as exc:
+        raise RuntimeError(f"Moomoo OpenD недоступен ({host}:{port})") from exc
+    if _opend_shutdown.is_set():
+        raise RuntimeError("Activity Scanner завершает работу")
+
+
 def moomoo_market_quotes(host="127.0.0.1", port=11111, symbols=("SPY", "QQQ", "DIA")):
     """Fetch US ETF snapshots from the user's local Moomoo OpenD quote service."""
+    _require_opend(host, port)
     try:
         from moomoo import OpenQuoteContext, RET_OK
     except Exception as exc:
@@ -403,6 +472,7 @@ def _moomoo_safe_float(value):
 
 def moomoo_us_snapshots(symbols, host="127.0.0.1", port=11111):
     """Fetch US stock snapshots from the authenticated local Moomoo OpenD."""
+    _require_opend(host, port)
     try:
         from moomoo import OpenQuoteContext, RET_OK
     except Exception as exc:
@@ -507,6 +577,7 @@ def premarket_snapshot_row(item, filters):
 def moomoo_rank_scan(phase, session_date, progress=lambda text: None, filters=None, watch=None, partial=lambda rows: None):
     filters = rank_filter_values(filters if filters is not None else RANK_DEFAULTS)
     min_gap, min_price, min_rvol, min_volume = (filters[k] for k in ('gap','price','rvol','volume'))
+    _require_opend()
     from moomoo import OpenQuoteContext, RET_OK, Market, SecurityType
     global _scan_universe_cache
     ctx = OpenQuoteContext(host='127.0.0.1', port=11111)
@@ -606,6 +677,7 @@ def moomoo_rank_scan(phase, session_date, progress=lambda text: None, filters=No
 
 def moomoo_history_quota(host="127.0.0.1", port=11111):
     """Return the broker-reported rolling 7-day historical candlestick quota."""
+    _require_opend(host, port)
     try:
         from moomoo import OpenQuoteContext, RET_OK
     except Exception as exc:
@@ -708,6 +780,7 @@ def moomoo_daily_gap_row(symbol, snapshot):
 
 def moomoo_intraday_batch(symbols, status_cb=None, host="127.0.0.1", port=11111):
     """Load recent 5m historical bars from Moomoo and calculate VWAP, OR and intraday RVOL."""
+    _require_opend(host, port)
     try:
         from moomoo import OpenQuoteContext, RET_OK, KLType, AuType
     except Exception as exc:
@@ -1578,7 +1651,10 @@ HISTORY_BATCH=1000
 class LiveFeed:
     def __init__(self):
         self.lock=threading.Lock(); self.keys=set(); self.latest={}; self.state='Подключение'; self.version=0
-        threading.Thread(target=self.run,daemon=True).start()
+        self._stop = threading.Event()
+        threading.Thread(target=self.run,daemon=True,name='CryptoLiveFeed').start()
+    def stop(self):
+        self._stop.set()
     def subscribe(self,keys):
         with self.lock:
             if keys!=self.keys:
@@ -1591,10 +1667,10 @@ class LiveFeed:
         def streams(keys):
             return [f'{sym.lower()}@kline_{tf}' for sym,tf in sorted(keys)]
         request_id=0
-        while True:
+        while not self._stop.is_set():
             with self.lock: keys=set(self.keys)
             if not keys:
-                time.sleep(.2); continue
+                self._stop.wait(.2); continue
             ws=None
             try:
                 ws=websocket.create_connection('wss://fstream.binance.com/market/stream?streams='+'/'.join(streams(keys)),timeout=3)
@@ -1602,7 +1678,7 @@ class LiveFeed:
                 subscribed=keys
                 with self.lock:self.state='Ожидание свечей'
                 last=time.monotonic()
-                while True:
+                while not self._stop.is_set():
                     with self.lock: desired=set(self.keys)
                     for method,changed in [('SUBSCRIBE',desired-subscribed),('UNSUBSCRIBE',subscribed-desired)]:
                         if changed:
@@ -1628,7 +1704,7 @@ class LiveFeed:
                             self.state='LIVE'
             except Exception:
                 with self.lock:self.state='Переподключение'
-                time.sleep(2)
+                self._stop.wait(2)
             finally:
                 if ws:
                     try:ws.close()
@@ -1668,7 +1744,8 @@ class Chart(tk.Frame):
                 base.mkdir(parents=True,exist_ok=True)
                 self.folder=Path(tempfile.mkdtemp(prefix='activity_crypto_tv_',dir=base))
                 self.title='ACTIVITY_CRYPTO_'+self.folder.name
-                self.proc=_start_helper([sys.executable,str(Path(__file__).resolve()),'--tv-helper',str(self.folder),self.title,str(os.getpid()),'crypto'],creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                args, env = _helper_command('--tv-helper',str(self.folder),self.title,str(os.getpid()),'crypto')
+                self.proc=_start_helper(args,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 self.draw()
             if self.proc:
                 if self.proc.poll() is not None or (self.folder/'error').exists():
@@ -1870,7 +1947,7 @@ class App:
     def _write_finviz_embed_helper(self):
         helper = Path(__file__).resolve().with_name("finviz_embedded.py")
         up_url, down_url = self._finviz_urls()
-        code = 'import webview, json, time, threading, os, sys\nfrom pathlib import Path\nprofile = Path(os.environ.get(\'LOCALAPPDATA\', str(Path.home()))) / \'ActivityScanner\' / \'FinvizProfile\'\nprofile.mkdir(parents=True, exist_ok=True)\noutput = profile.parent / \'finviz_live_symbols.json\'\nwindows = {}\nhelper_pid = os.getppid() if getattr(sys, \'frozen\', False) else os.getpid()\nJS = "(() => {const valid=t=>/^[A-Z][A-Z0-9.\\\\-]{0,9}$/.test(t);const symbols=[];const docs=[document];for(let i=0;i<docs.length;i++){for(const frame of docs[i].querySelectorAll(\'iframe\')){try{if(frame.contentDocument&&!docs.includes(frame.contentDocument))docs.push(frame.contentDocument)}catch(e){}}}for(const d of docs){for(const row of d.querySelectorAll(\'tr,[role=row]\')){const cells=Array.from(row.children).filter(c=>c.matches(\'td,th,[role=cell],[role=gridcell]\'));if(cells.length<4||!/^\\\\d+$/.test(cells[0].innerText.trim()))continue;for(const cell of cells.slice(1,4)){const a=Array.from(cell.querySelectorAll(\'a\')).find(a=>valid(a.innerText.trim()));if(a){symbols.push(a.innerText.trim());break}const t=cell.innerText.trim();if(valid(t)){symbols.push(t);break}}}if(!symbols.length){for(const a of d.querySelectorAll(\'a[href]\')){try{const u=new URL(a.href,d.baseURI);const t=u.searchParams.get(\'t\');if(t&&valid(t)&&a.innerText.trim()===t&&(/quote(?:\\\\.ashx)?$/i.test(u.pathname)||a.className.toString().includes(\'ticker\')))symbols.push(t)}catch(e){}}}}const records={};for(const d of docs){for(const table of d.querySelectorAll(\'table,[role=grid]\')){const rows=Array.from(table.querySelectorAll(\'tr,[role=row]\'));const cells=r=>Array.from(r.children).map(c=>(c.innerText||\'\').trim());const header=rows.find(r=>cells(r).some(x=>x.toLowerCase()===\'ticker\')&&cells(r).some(x=>x.toLowerCase()===\'price\'));if(!header)continue;const names=cells(header).map(x=>x.toLowerCase());for(const row of rows){const v=cells(row);const ticker=v[names.indexOf(\'ticker\')];if(!ticker||!valid(ticker)||!symbols.includes(ticker))continue;const get=(...keys)=>{const j=names.findIndex(n=>keys.includes(n));return j<0?\'\':v[j]||\'\'};records[ticker]={price:get(\'price\'),gap:get(\'gap\',\'gap %\'),change:get(\'change\',\'change %\'),volume:get(\'volume\')};}}}return JSON.stringify({symbols:[...new Set(symbols)],records,ready:symbols.length>0||docs.some(d=>/no stocks|no results|\\\\b0 total\\\\b/i.test(d.body?.innerText||\'\')),error:symbols.length?\'\':\'rows not detected; \'+docs.map(d=>\'rows=\'+d.querySelectorAll(\'tr,[role=row]\').length+\', links=\'+d.querySelectorAll(\'a\').length).join(\'; \')});})()"\nALIGN_JS = "(() => {\\nif (!location.pathname.includes(\'screener.ashx\')) return false;\\nconst norm=e=>(e.innerText||\'\').trim().toLowerCase();\\nconst state=window.__activityAlign||(window.__activityAlign={done:false,stable:0,last:null,user:false});\\nif (!state.bound) {state.bound=true; for(const event of [\'wheel\',\'touchstart\',\'pointerdown\',\'keydown\']) window.addEventListener(event,()=>{state.user=true},{capture:true,passive:true});}\\nif(state.done||state.user) return true;\\nconst rows=Array.from(document.querySelectorAll(\'tr,[role=row]\'));\\nfor(const row of rows){\\n const names=Array.from(row.children).map(norm);\\n if(!names.some(t=>/^ticker$/.test(t))||!names.some(t=>/\\\\bvolume\\\\b/.test(t))||!names.some(t=>/^price$/.test(t))) continue;\\n if(!row.getBoundingClientRect().height) continue;\\n const table=row.closest(\'table,[role=grid]\');\\n if(!table||!Array.from(table.querySelectorAll(\'tr,[role=row]\')).some(r=>/^\\\\d+$/.test(norm(r.firstElementChild||r)))) continue;\\n row.scrollIntoView({block:\'start\',inline:\'nearest\',behavior:\'auto\'});\\n const rect=row.getBoundingClientRect(); const pos=Math.round(rect.top+window.scrollY);\\n state.stable=(state.last===pos && Math.abs(rect.top)<8)?state.stable+1:0; state.last=pos;\\n if(state.stable>=5) state.done=true;\\n return state.done;\\n}\\nreturn false;\\n})()"\ndef poll():\n    pages={}; last={d:time.monotonic() for d in windows}; seen={}; pending={}; ready_at={}\n    for direction, window in windows.items():\n        def loaded(*args, d=direction):\n            ready_at[d]=time.monotonic()\n        window.events.loaded += loaded\n    while True:\n        for direction, window in windows.items():\n            try:\n                request=profile.parent / (\'finviz_refresh_\'+direction+\'.json\')\n                try:\n                    cmd=json.loads(request.read_text(encoding=\'utf-8\'))\n                    token=cmd.get(\'token\') if cmd.get(\'pid\')==helper_pid else None\n                except (OSError,ValueError): token=None\n                manual=token is not None and token!=seen.get(direction)\n                now=time.monotonic()\n                if manual:\n                    seen[direction]=token; last[direction]=now\n                    if not window.events.loaded.is_set():\n                        continue\n                    pages[direction]={\'ready\':False,\'error\':\'refreshing\'}\n                    pending[direction]=now\n                    window.evaluate_js("(() => { setTimeout(() => location.reload(), 250); return true; })()")\n                    continue\n                if direction in pending:\n                    if ready_at.get(direction,0)<pending[direction] and now-pending[direction]<15: continue\n                    pending.pop(direction,None)\n                if not window.events.loaded.is_set(): continue\n                result=window.evaluate_js(JS)\n                for _ in range(2):\n                    if isinstance(result,str): result=json.loads(result)\n                if isinstance(result,dict): pages[direction]=result\n            except Exception as e:\n                pages[direction]={\'ready\':False,\'error\':str(e)[:150]}\n        try:\n            tmp=output.with_suffix(\'.tmp\'); tmp.write_text(json.dumps({\'time\':time.time(),\'pages\':pages,\'pid\':helper_pid}),encoding=\'utf-8\'); tmp.replace(output)\n        except OSError: pass\n        time.sleep(2)\n'
+        code = 'import webview, json, time, threading, os, sys\nfrom pathlib import Path\nprofile = Path(os.environ.get(\'LOCALAPPDATA\', str(Path.home()))) / \'ActivityScanner\' / \'FinvizProfile\'\nprofile.mkdir(parents=True, exist_ok=True)\noutput = profile.parent / \'finviz_live_symbols.json\'\nwindows = {}\nhelper_pid = os.getppid() if getattr(sys, \'frozen\', False) else os.getpid()\nJS = "(() => {const valid=t=>/^[A-Z][A-Z0-9.\\\\-]{0,9}$/.test(t);const symbols=[];const docs=[document];for(let i=0;i<docs.length;i++){for(const frame of docs[i].querySelectorAll(\'iframe\')){try{if(frame.contentDocument&&!docs.includes(frame.contentDocument))docs.push(frame.contentDocument)}catch(e){}}}for(const d of docs){for(const row of d.querySelectorAll(\'tr,[role=row]\')){const cells=Array.from(row.children).filter(c=>c.matches(\'td,th,[role=cell],[role=gridcell]\'));if(cells.length<4||!/^\\\\d+$/.test(cells[0].innerText.trim()))continue;for(const cell of cells.slice(1,4)){const a=Array.from(cell.querySelectorAll(\'a\')).find(a=>valid(a.innerText.trim()));if(a){symbols.push(a.innerText.trim());break}const t=cell.innerText.trim();if(valid(t)){symbols.push(t);break}}}if(!symbols.length){for(const a of d.querySelectorAll(\'a[href]\')){try{const u=new URL(a.href,d.baseURI);const t=u.searchParams.get(\'t\');if(t&&valid(t)&&a.innerText.trim()===t&&(/quote(?:\\\\.ashx)?$/i.test(u.pathname)||a.className.toString().includes(\'ticker\')))symbols.push(t)}catch(e){}}}}const records={};for(const d of docs){for(const table of d.querySelectorAll(\'table,[role=grid]\')){const rows=Array.from(table.querySelectorAll(\'tr,[role=row]\'));const cells=r=>Array.from(r.children).map(c=>(c.innerText||\'\').trim());const header=rows.find(r=>cells(r).some(x=>x.toLowerCase()===\'ticker\')&&cells(r).some(x=>x.toLowerCase()===\'price\'));if(!header)continue;const names=cells(header).map(x=>x.toLowerCase());for(const row of rows){const v=cells(row);const ticker=v[names.indexOf(\'ticker\')];if(!ticker||!valid(ticker)||!symbols.includes(ticker))continue;const get=(...keys)=>{const j=names.findIndex(n=>keys.includes(n));return j<0?\'\':v[j]||\'\'};records[ticker]={price:get(\'price\'),gap:get(\'gap\',\'gap %\'),change:get(\'change\',\'change %\'),volume:get(\'volume\')};}}}return JSON.stringify({symbols:[...new Set(symbols)],records,ready:symbols.length>0||docs.some(d=>/no stocks|no results|\\\\b0 total\\\\b/i.test(d.body?.innerText||\'\')),error:symbols.length?\'\':\'rows not detected; \'+docs.map(d=>\'rows=\'+d.querySelectorAll(\'tr,[role=row]\').length+\', links=\'+d.querySelectorAll(\'a\').length).join(\'; \')});})()"\nALIGN_JS = "(() => {\\nif (!location.pathname.includes(\'screener.ashx\')) return false;\\nconst norm=e=>(e.innerText||\'\').trim().toLowerCase();\\nconst state=window.__activityAlign||(window.__activityAlign={done:false,stable:0,last:null,user:false});\\nif (!state.bound) {state.bound=true; for(const event of [\'wheel\',\'touchstart\',\'pointerdown\',\'keydown\']) window.addEventListener(event,()=>{state.user=true},{capture:true,passive:true});}\\nif(state.done||state.user) return true;\\nconst rows=Array.from(document.querySelectorAll(\'tr,[role=row]\'));\\nfor(const row of rows){\\n const names=Array.from(row.children).map(norm);\\n if(!names.some(t=>/^ticker$/.test(t))||!names.some(t=>/\\\\bvolume\\\\b/.test(t))||!names.some(t=>/^price$/.test(t))) continue;\\n if(!row.getBoundingClientRect().height) continue;\\n const table=row.closest(\'table,[role=grid]\');\\n if(!table||!Array.from(table.querySelectorAll(\'tr,[role=row]\')).some(r=>/^\\\\d+$/.test(norm(r.firstElementChild||r)))) continue;\\n row.scrollIntoView({block:\'start\',inline:\'nearest\',behavior:\'auto\'});\\n const rect=row.getBoundingClientRect(); const pos=Math.round(rect.top+window.scrollY);\\n state.stable=(state.last===pos && Math.abs(rect.top)<8)?state.stable+1:0; state.last=pos;\\n if(state.stable>=5) state.done=true;\\n return state.done;\\n}\\nreturn false;\\n})()"\npages = {}\npages_lock = threading.Lock()\nlog_lock = threading.Lock()\ndef log_state(direction, state):\n    try:\n        with log_lock:\n            with (profile.parent / \'finviz_v296_9.log\').open(\'a\', encoding=\'utf-8\') as f:\n                f.write(time.strftime(\'%Y-%m-%d %H:%M:%S\') + \' pid=\' + str(helper_pid) + \' \' + direction + \' \' + state + \'\\n\')\n    except OSError:\n        pass\n\ndef poll_page(direction, window):\n    request = profile.parent / (\'finviz_refresh_\' + direction + \'.json\')\n    seen = None\n    last_navigation = time.monotonic()\n    pending = False\n    retried = False\n    last_state = None\n    def publish(page, state):\n        nonlocal last_state\n        with pages_lock:\n            pages[direction] = dict(page, checked_at=time.time())\n        if state != last_state:\n            log_state(direction, state)\n            last_state = state\n    def navigate(reason, keep_url=False):\n        nonlocal last_navigation, pending\n        last_navigation = time.monotonic()\n        pending = True\n        publish({\'ready\':False, \'error\':reason}, reason)\n        if keep_url and window.events.loaded.is_set():\n            try:\n                window.evaluate_js("(() => { setTimeout(() => location.reload(), 250); return true; })()")\n                return\n            except Exception:\n                pass\n        window.load_url(defaults[direction])\n    while True:\n        try:\n            try:\n                cmd = json.loads(request.read_text(encoding=\'utf-8\'))\n                token = cmd.get(\'token\') if cmd.get(\'pid\') == helper_pid else None\n            except (OSError, ValueError):\n                token = None\n            now = time.monotonic()\n            if token is not None and token != seen:\n                seen = token\n                retried = False\n                navigate(\'manual refresh\', keep_url=True)\n            elif pending and now-last_navigation < 3:\n                pass\n            elif not window.events.loaded.is_set():\n                publish({\'ready\':False,\'error\':\'waiting for page load\'}, \'waiting for page load\')\n                if not retried and now-last_navigation >= 25:\n                    retried = True\n                    navigate(\'automatic retry: page not loaded\')\n            else:\n                pending = False\n                result = window.evaluate_js(JS)\n                for _ in range(2):\n                    if isinstance(result, str):\n                        result = json.loads(result)\n                if isinstance(result, dict):\n                    if result.get(\'ready\'):\n                        publish(result, \'ready\')\n                    else:\n                        probe = window.evaluate_js("(() => ({blank: !document.body || (!document.body.innerText.trim() && !document.querySelector(\'table,iframe,canvas,video\')) || location.href === \'about:blank\'}))()")\n                        if isinstance(probe, str):\n                            probe = json.loads(probe)\n                        blank = isinstance(probe, dict) and probe.get(\'blank\')\n                        publish(result, \'blank document\' if blank else \'loaded; rows not detected\')\n                        if blank and not retried and now-last_navigation >= 25:\n                            retried = True\n                            navigate(\'automatic retry: blank page\')\n                else:\n                    publish({\'ready\':False,\'error\':\'invalid page result\'}, \'invalid page result\')\n        except Exception as e:\n            publish({\'ready\':False,\'error\':str(e)[:150]}, \'error: \' + str(e)[:150])\n        time.sleep(2)\n\ndef poll():\n    for direction, window in windows.items():\n        threading.Thread(target=poll_page,args=(direction,window),name=\'Finviz-\'+direction,daemon=True).start()\n    while True:\n        try:\n            now = time.time()\n            with pages_lock:\n                snapshot = {d: dict(p) for d,p in pages.items()}\n            for d in windows:\n                if d not in snapshot or now-snapshot[d].get(\'checked_at\',0)>15:\n                    snapshot[d] = {\'ready\':False,\'error\':\'waiting for browser response\'}\n            tmp=output.with_suffix(\'.tmp\')\n            tmp.write_text(json.dumps({\'time\':now,\'pages\':snapshot,\'pid\':helper_pid}),encoding=\'utf-8\')\n            tmp.replace(output)\n        except OSError:\n            pass\n        time.sleep(2)\n'
         code += f"\nwindows['up'] = webview.create_window('ACTIVITY_FINVIZ_GAP_UP', {up_url!r}, width=1000, height=800, min_size=(350,300), hidden=True)\n"
         code += f"windows['down'] = webview.create_window('ACTIVITY_FINVIZ_GAP_DOWN', {down_url!r}, width=1000, height=800, min_size=(350,300), hidden=True)\n"
         code += f"defaults = {{'up': {up_url!r}, 'down': {down_url!r}}}\n"
@@ -2021,6 +2098,8 @@ class App:
                 raise ctypes.WinError(parent_error)
             self.finviz_hwnds[direction] = hwnd
             self._resize_finviz_window(direction)
+            for delay in (350, 1200, 3000):
+                self.window.after(delay, lambda d=direction: self._resize_finviz_window(d))
             return True
         except Exception as exc:
             self.us_finviz_status.configure(text=f'Не удалось встроить Finviz {direction.upper()}: {exc}', fg='#f05260')
@@ -2042,6 +2121,7 @@ class App:
         if active: self.open_finviz_pair()
 
     def _resize_finviz_window(self, direction):
+        if getattr(self, '_closing', False): return
         hwnd = getattr(self, 'finviz_hwnds', {}).get(direction)
         if not hwnd:
             return
@@ -2077,15 +2157,23 @@ class App:
         for direction in ('up', 'down'):
             hwnd = self.finviz_hwnds.get(direction)
             if not hwnd or not user32.IsWindow(hwnd):
+                self.finviz_hwnds.pop(direction, None)
                 self._attach_finviz_window(direction)
             else:
                 self._resize_finviz_window(direction)
         if len(self.finviz_hwnds) < 2 and attempt < 90:
             self.window.after(300, lambda: self._poll_finviz_embed(attempt + 1))
         elif len(self.finviz_hwnds) == 2:
-            self.us_finviz_status.configure(text='Finviz встроен: GAP UP и GAP DOWN готовы. Тикеры можно копировать в торговый терминал.', fg='#00c9a7')
+            self.us_finviz_status.configure(text='Оба окна Finviz встроены. Ожидание данных страниц.', fg='#e5b64e')
         else:
             self.us_finviz_status.configure(text='Не удалось встроить окна Finviz. Проверь WebView2 и повтори запуск.', fg='#f05260')
+
+    def _check_finviz_pages(self, process):
+        if getattr(self, '_closing', False) or process is not getattr(self, '_finviz_process', None) or process.poll() is not None:
+            return
+        _, detail, ready = self._live_finviz_symbols()
+        self.us_finviz_status.configure(text='Finviz: '+detail, fg='#00c9a7' if ready else '#e5b64e')
+        self._finviz_status_after = self.window.after(2500, lambda: self._check_finviz_pages(process))
 
     def open_finviz_browser(self, gap_direction='all'):
         self.open_finviz_pair()
@@ -2110,18 +2198,9 @@ class App:
             self.us_finviz_status.configure(text='Запускаю два встроенных окна Finviz…', fg='#e5b64e')
             if getattr(sys, "frozen", False):
                 up_url, down_url = self._finviz_urls()
-                # A PyInstaller one-file parent passes _PYI_* variables to child
-                # processes. When this EXE relaunches itself as the Finviz helper,
-                # the child can incorrectly reuse the parent's temporary _MEI folder
-                # and fail to load python312.dll. Start it with a clean bootloader env.
-                child_env = os.environ.copy()
-                for env_key in list(child_env):
-                    if env_key.startswith("_PYI_") or env_key == "_MEIPASS2":
-                        child_env.pop(env_key, None)
+                args, env = _helper_command('--finviz-helper',up_url,down_url)
                 self._finviz_process = _start_helper(
-                    [sys.executable, "--finviz-helper", up_url, down_url],
-                    cwd=str(Path(sys.executable).resolve().parent),
-                    env=child_env
+                    args, cwd=str(Path(sys.executable).resolve().parent), env=env
                 )
             else:
                 helper = self._write_finviz_embed_helper()
@@ -2129,6 +2208,7 @@ class App:
                     [sys.executable, str(helper)], cwd=str(helper.parent)
                 )
             self.window.after(700, lambda: self._poll_finviz_embed())
+            self.window.after(1800, lambda p=self._finviz_process: self._check_finviz_pages(p))
         except Exception as exc:
             self.us_finviz_status.configure(text=f'Ошибка запуска Finviz: {exc}', fg='#f05260')
             messagebox.showerror('FINVIZ', f'Не удалось запустить встроенные окна:\n{exc}')
@@ -2142,7 +2222,21 @@ class App:
                 pass
 
     def _on_close_app(self):
-        try: self._close_app_impl()
+        if getattr(self, '_closing', False):
+            return
+        self._closing = True
+        _opend_shutdown.set()
+        # Invalidate outstanding crypto results and cancel queued work before Tk closes.
+        self.g = getattr(self, 'g', 0) + 1
+        try:
+            feed = getattr(self, 'feed', None)
+            if feed is not None:
+                feed.stop()
+            for name in ('history_pool', 'analytics_pool', 'chart_pool', 'prefetch_pool'):
+                pool = getattr(self, name, None)
+                if pool is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+            self._close_app_impl()
         finally:
             _stop_all_helpers()
             try: self.window.destroy()
@@ -2488,6 +2582,7 @@ class App:
                     "  try {",
                     "    Move-Item -LiteralPath $temp -Destination $target -Force -ErrorAction Stop",
                     "    if (Test-Path -LiteralPath $target) {",
+                    "      $env:PYINSTALLER_RESET_ENVIRONMENT = '1'",
                     "      Start-Process -FilePath $target -WorkingDirectory $workDir",
                     "      break",
                     "    }",
@@ -2862,6 +2957,7 @@ class App:
         def worker():
             result={}; ctx=None
             try:
+                _require_opend()
                 from moomoo import OpenQuoteContext, RET_OK, KLType, AuType
                 from zoneinfo import ZoneInfo
                 now=datetime.now(ZoneInfo('America/New_York'))
@@ -2937,6 +3033,7 @@ class App:
                 self.window.after(0,lambda:messagebox.showwarning('Moomoo OpenD',msg))
                 return
             for _ in range(60):
+                if _opend_shutdown.is_set(): return
                 if online():
                     self.window.after(0,self.refresh_market_overview)
                     return
@@ -2945,7 +3042,7 @@ class App:
 
     def refresh_market_overview(self):
         """Fetch SPY/QQQ/DIA snapshots from the local Moomoo OpenD service."""
-        if not hasattr(self, "market_overview_values") or getattr(self, "_market_overview_loading", False):
+        if getattr(self, "_closing", False) or not hasattr(self, "market_overview_values") or getattr(self, "_market_overview_loading", False):
             return
         try:
             pending = getattr(self, "_market_overview_after_id", None)
@@ -3132,6 +3229,7 @@ class App:
         def worker():
             ctx = None
             try:
+                _require_opend()
                 from moomoo import OpenQuoteContext, RET_OK
                 ctx = OpenQuoteContext(host='127.0.0.1',port=11111)
                 ret, frame = ctx.get_market_snapshot(['US.'+symbol])
@@ -4580,7 +4678,7 @@ class App:
         root.after(1800,self._rank_tick)
         show_market('stocks')
         root=self.crypto_page
-        self.root=root; root.configure(bg=BG); self.q=queue.Queue(); self.history_q=queue.Queue(); self.history_pool=ThreadPoolExecutor(max_workers=3); self._daily_history_ready=set(); self.symbols=None; self.busy=False; self.g=0; self.page=0; self.pages=1; self.cards={}; self.windows=[]; self.active_chart=None; self.feed=LiveFeed()
+        self.root=root; root.configure(bg=BG); self.q=queue.Queue(); self.history_q=queue.Queue(); self.history_pool=ThreadPoolExecutor(max_workers=3,thread_name_prefix='CryptoHistory'); self._daily_history_ready=set(); self.symbols=None; self.busy=False; self.g=0; self.page=0; self.pages=1; self.cards={}; self.windows=[]; self.active_chart=None; self.feed=LiveFeed()
         self.ray_mode=tk.BooleanVar(value=False); self.magnet=tk.IntVar(value=2); self.ray_file=APP_DATA_DIR/'activity_rays.json'; _migrate_legacy_file(Path(__file__).resolve().with_name('activity_rays.json'), self.ray_file); self.rays={}
         try:
             raw=json.loads(self.ray_file.read_text(encoding='utf-8')); self.rays={k:[[int(t),float(p)] for t,p in v if math.isfinite(float(p))] for k,v in raw.items()}
@@ -4647,7 +4745,7 @@ class App:
         self.window.option_add('*Entry.background','#172433')
         self.window.option_add('*Entry.foreground',FG)
         self.window.option_add('*Entry.insertBackground',FG)
-        self.max_distance=3.0; self.minimum=tk.StringVar(value='0'); self.min_volume=tk.StringVar(value='0'); self.rvol_min=tk.StringVar(value='2'); self.rvol_scores={}; self.volume_events={}; self.volume_marks={}; self.candle_cache={}; self._cache_used={}; self.view_cache={}; self.tab_cache={}; self.analytics_busy=False; self.analytics_lock=threading.Lock(); self.analytics_pool=ThreadPoolExecutor(max_workers=2); self.chart_pool=ThreadPoolExecutor(max_workers=6); self.prefetch_pool=ThreadPoolExecutor(max_workers=2); self.preview_q=queue.Queue()
+        self.max_distance=3.0; self.minimum=tk.StringVar(value='0'); self.min_volume=tk.StringVar(value='0'); self.rvol_min=tk.StringVar(value='2'); self.rvol_scores={}; self.volume_events={}; self.volume_marks={}; self.candle_cache={}; self._cache_used={}; self.view_cache={}; self.tab_cache={}; self.analytics_busy=False; self.analytics_lock=threading.Lock(); self.analytics_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='CryptoAnalytics'); self.chart_pool=ThreadPoolExecutor(max_workers=6,thread_name_prefix='CryptoCharts'); self.prefetch_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='CryptoPrefetch'); self.preview_q=queue.Queue()
         self.tf=tk.StringVar(value='1m'); self.number=tk.StringVar(value='12'); self.history=tk.StringVar(value='500'); self.overview_sort='quoteVolume'; self.overview_sort_desc=True; self.crypto_market_sort=self._layout_settings.get('crypto_market_sort','change'); self.crypto_market_sort=self.crypto_market_sort if self.crypto_market_sort in ('change','count','quoteVolume') else 'change'; self.overview_selected='BTCUSDT'; self.overview_rows=[]; self.overview_chart=None; self.overview_prefetch=set(); self._tf_prefetch_busy=False; self._tf_prefetch_results=queue.Queue(); self._tf_prefetch_retry={}
         top=tk.Frame(root,bg=BG,height=34); top.pack(fill='x'); top.pack_propagate(False)
         tk.Label(top,text='BINANCE FUTURES',font=('Segoe UI',10,'bold'),bg=BG,fg=FG).pack(side='left',padx=10)
@@ -5096,7 +5194,7 @@ class App:
         if 0<=self.page+d<self.pages:self.page+=d; self.g+=1; self.preview(); self.refresh()
     def tick(self):self.refresh(); self.root.after(10000,self.tick)
     def refresh(self):
-        if self.busy:return
+        if getattr(self, '_closing', False) or self.busy:return
         try:m=int(self.minimum.get().replace(' ','')); v=int(self.min_volume.get()); rv=float(self.rvol_min.get()); assert m>=0 and v>=0 and rv>0
         except (ValueError,AssertionError):self.status.set('Введите целое число сделок от 0');return
         self.busy=True; args=(self.g,self.tabs.index('current'),self.page,self.tf.get(),int(self.number.get()),int(self.history.get()),m,v,rv,[(c.symbol,c.tf) for win,c in self.windows if win.winfo_exists()],self.crypto_market_sort); threading.Thread(target=self.worker,args=args,daemon=True).start()
@@ -5685,6 +5783,7 @@ class USChartSlot:
                     end=datetime.now(ZoneInfo('America/New_York')).date()
 
                 if not no_more_history:
+                    _require_opend()
                     from moomoo import OpenQuoteContext, RET_OK, KLType, AuType
                     ctx=OpenQuoteContext(host='127.0.0.1',port=11111)
                     kind=getattr(KLType,{'1m':'K_1M','5m':'K_5M','15m':'K_15M','30m':'K_30M','1H':'K_60M','1D':'K_DAY'}[tf])
@@ -5749,18 +5848,8 @@ class USChartSlot:
                 import tempfile
                 self._tv_folder=Path(tempfile.mkdtemp(prefix='activity_tv_'))
                 self._tv_title='ACTIVITY_TV_'+self._tv_folder.name
-                if getattr(sys,'frozen',False):
-                    # A frozen PyInstaller EXE must receive the helper flag directly.
-                    # Passing the extracted .py path makes the EXE start a second main window.
-                    helper_args=[sys.executable,'--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid())]
-                    helper_env=os.environ.copy()
-                    for env_key in list(helper_env):
-                        if env_key.startswith('_PYI_') or env_key=='_MEIPASS2':
-                            helper_env.pop(env_key,None)
-                else:
-                    helper_args=[sys.executable,str(Path(__file__).resolve()),'--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid())]
-                    helper_env=None
-                self._tv_proc=_start_helper(helper_args,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),env=helper_env)
+                args, env = _helper_command('--tv-helper',str(self._tv_folder),self._tv_title,str(os.getpid()))
+                self._tv_proc=_start_helper(args,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 self._tv_payload=None; self._draw_us_chart()
             if self._tv_proc is not None:
                 u=ctypes.windll.user32; H=ctypes.wintypes.HWND
@@ -5837,9 +5926,10 @@ class USChartSlot:
 
 
 if __name__=='__main__':
-    if len(sys.argv)>=5 and sys.argv[1]=='--tv-helper':
+    mode = _startup_mode(sys.argv[1:], os.environ.get('ACTIVITY_SCANNER_HELPER') == '1')
+    if mode == 'tv':
         tv_helper(sys.argv[2],sys.argv[3],sys.argv[4],sys.argv[5] if len(sys.argv)>5 else "stocks")
-    elif len(sys.argv) >= 4 and sys.argv[1] == "--finviz-helper":
+    elif mode == "finviz":
         try:
             # Run the same helper used by the Python build. In a frozen one-file
             # build this keeps the WebView windows hidden until the parent embeds
@@ -5851,7 +5941,46 @@ if __name__=='__main__':
         except Exception as exc:
             import tkinter.messagebox as _messagebox
             _messagebox.showerror("Finviz", f"Не удалось запустить встроенный браузер:\n{exc}")
-    else:
+    elif mode == 'test':
+        checks = {
+            'frozen': bool(getattr(sys,'frozen',False)),
+            'version': APP_VERSION,
+            'stocks': _startup_mode(['--tv-helper','tmp','title','123']) == 'tv',
+            'crypto': _startup_mode(['--tv-helper','tmp','title','123','crypto']) == 'tv',
+            'finviz': _startup_mode(['--finviz-helper','up','down']) == 'finviz',
+            'unknown_rejected': _startup_mode(['unexpected.py','--tv-helper']) == 'reject',
+            'missing_rejected': _startup_mode(['--tv-helper']) == 'reject',
+            'helper_no_args_rejected': _startup_mode([],True) == 'reject',
+        }
+        checks['ok'] = all(checks[k] for k in ('stocks','crypto','finviz','unknown_rejected','missing_rejected','helper_no_args_rejected'))
+        Path(sys.argv[2]).write_text(json.dumps(checks), encoding='utf-8')
+        sys.exit(0 if checks['ok'] else 2)
+    elif mode == 'main':
+        if not _acquire_main_mutex():
+            sys.exit(0)
         root=tk.Tk()
         try: App(root); root.mainloop()
-        finally: _stop_all_helpers()
+        finally:
+            _stop_all_helpers()
+            # Diagnostic only: a daemon timer never keeps the application alive.
+            # If shutdown still stalls, record thread stacks without local variables.
+            def shutdown_snapshot(stage):
+                try:
+                    import traceback
+                    frames = sys._current_frames()
+                    with (APP_DATA_DIR / 'shutdown_v296_9.log').open('a', encoding='utf-8') as log:
+                        log.write(f'\n{datetime.now().isoformat()} {stage} pid={os.getpid()}\n')
+                        for thread in threading.enumerate():
+                            log.write(f'{thread.name} daemon={thread.daemon} ident={thread.ident}\n')
+                            frame = frames.get(thread.ident)
+                            if frame is not None:
+                                for item in traceback.extract_stack(frame):
+                                    log.write(f'  {Path(item.filename).name}:{item.lineno} {item.name}\n')
+                except Exception:
+                    pass
+            shutdown_snapshot('mainloop returned')
+            timer = threading.Timer(20, shutdown_snapshot, args=('still alive after 20 seconds',))
+            timer.daemon = True
+            timer.start()
+    else:
+        sys.exit(2)
