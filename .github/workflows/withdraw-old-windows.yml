@@ -1,0 +1,40 @@
+name: Withdraw unsafe Windows builds v0.296.4 and v0.296.5
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/withdraw-old-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  withdraw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Remove only the two withdrawn EXE assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, subprocess
+          repo = os.environ['GH_REPO']
+          assert repo == 'Xlst888/ActivityScanner-Releases'
+          targets = [('v0.296.4',846846543,'sha256:1f4e25c0c180bf949967bc8fe2513444aa2e27dba494b380924afa0897d6706e'),('v0.296.5',846888409,'sha256:f438f6bb45a9acbeb25ae1b11aa85399a424b1a66d3acfc363def00b42eae46a')]
+          approved = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/tags/v0.296.9']))
+          assert any(a['id']==849660624 and a['name']=='ActivityScanner.exe' and a['digest']=='sha256:daa500b5ccd79e20ab39cb7794ffed8f3a3a81396f79f8a5a55a7c3b9502cabe' for a in approved['assets'])
+          for tag, asset_id, digest in targets:
+              release = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/tags/{tag}']))
+              assert release['tag_name'] == tag
+              assets = [a for a in release['assets'] if a['name']=='ActivityScanner.exe']
+              if not assets:
+                  print(tag, 'already withdrawn')
+                  continue
+              assert len(assets)==1 and assets[0]['id']==asset_id and assets[0]['digest']==digest
+              subprocess.run(['gh','api','--method','DELETE',f'repos/{repo}/releases/assets/{asset_id}'],check=True)
+              release = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/tags/{tag}']))
+              assert all(a['name']!='ActivityScanner.exe' for a in release['assets'])
+              print(tag, 'EXE withdrawn; other files retained')
+          PY
