@@ -1,0 +1,80 @@
+name: Publish approved v0.296.9
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v02969.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-v02969
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify approved build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/48021205833" > run.json
+          gh api "repos/$GH_REPO/actions/artifacts/16150425813" > artifact.json
+          python - <<'PY'
+          import json
+          r = json.load(open('run.json'))
+          a = json.load(open('artifact.json'))
+          assert r['conclusion'] == 'success'
+          assert r['head_sha'] == '9e368ce0b65a91636c4c7de49547d9ee1d3f8614'
+          assert a['id'] == 16150425813 and not a['expired']
+          assert a['workflow_run']['id'] == r['id']
+          assert a['digest'] == 'sha256:c35af2c0343586755df528b34b7dd1d8e4eb31f11c02e68cbaee48093f630ee8'
+          PY
+      - name: Download exact approved archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/artifacts/16150425813/zip" > candidate.zip
+          echo 'c35af2c0343586755df528b34b7dd1d8e4eb31f11c02e68cbaee48093f630ee8  candidate.zip' | sha256sum -c
+          mkdir candidate
+          python - <<'PY'
+          import zipfile
+          expected = {'ActivityScanner.exe','activity_scanner.py','result.json','SHA256SUMS.txt'}
+          with zipfile.ZipFile('candidate.zip') as z:
+              assert set(z.namelist()) == expected
+              z.extractall('candidate')
+          PY
+      - name: Check release payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd candidate
+          sha256sum -c SHA256SUMS.txt
+          python - <<'PY'
+          import json, pathlib, hashlib, ast
+          p = pathlib.Path('activity_scanner.py').read_bytes()
+          assert hashlib.sha1(b'blob '+str(len(p)).encode()+b'\0'+p).hexdigest() == 'd9e2f703d7490e5f0b049a62155dba58dff43c52'
+          ast.parse(p)
+          r = json.loads(pathlib.Path('result.json').read_text(encoding='utf-8-sig'))
+          assert r['version'] == '0.296.9'
+          assert all(r.get(k) is True for k in ('ok','frozen','stocks','crypto','finviz','unknown_rejected','missing_rejected','helper_no_args_rejected'))
+          assert pathlib.Path('ActivityScanner.exe').read_bytes()[:2] == b'MZ'
+          PY
+      - name: Publish only approved version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.296.9 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create v0.296.9 candidate/ActivityScanner.exe candidate/activity_scanner.py candidate/SHA256SUMS.txt candidate/result.json --target 9e368ce0b65a91636c4c7de49547d9ee1d3f8614 --title 'Activity Scanner v0.296.9' --notes 'Approved Windows build from Actions run 48021205833. Startup routing and termination tests passed. User confirmed Finviz, Crypto, US Scanner and process cleanup on Windows. Automatic update manifest is unchanged; install manually. Earlier v0.296.4 and v0.296.5 Windows EXEs are withdrawn and should not be used.' --latest
+          gh release view v0.296.9 --json url,tagName,assets,isDraft
