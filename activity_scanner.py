@@ -155,7 +155,7 @@ def _dpapi_crypt(data, decrypt=False):
         kernel.LocalFree(ctypes.cast(output.pbData, ctypes.c_void_p))
 
 BASE='https://fapi.binance.com'; BG='#0b1017'; PANEL='#111923'; FG='#eef3fa'; UP='#00c9a7'; DOWN='#f05260'; GRID='#263342'
-APP_VERSION = '0.296.10'
+APP_VERSION = '0.296.11'
 APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ActivityScanner'
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
