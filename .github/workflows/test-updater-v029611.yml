@@ -1,0 +1,194 @@
+name: Prepare isolated updater test 0.296.10 to 0.296.11
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/test-updater-v029611.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: test-updater-v029611
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify approved build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/48052088957" > run.json
+          gh api "repos/$GH_REPO/actions/artifacts/16164110647" > artifact.json
+          python - <<'PY'
+          import json
+          r = json.load(open('run.json'))
+          a = json.load(open('artifact.json'))
+          assert r['conclusion'] == 'success'
+          assert r['head_sha'] == 'd54a29cd277691a9d31c04f178e54496070ed6e0'
+          assert a['id'] == 16164110647 and not a['expired']
+          assert a['workflow_run']['id'] == r['id']
+          assert a['digest'] == 'sha256:2b93d51c1ade730e1e17a96424b9f3f4e922e6150a3b3ea1258ad00863d0cea1'
+          PY
+      - name: Download exact approved archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/artifacts/16164110647/zip" > candidate.zip
+          echo '2b93d51c1ade730e1e17a96424b9f3f4e922e6150a3b3ea1258ad00863d0cea1  candidate.zip' | sha256sum -c
+          mkdir candidate
+          python - <<'PY'
+          import zipfile
+          expected = {'ActivityScanner.exe','activity_scanner.py','result.json','SHA256SUMS.txt'}
+          with zipfile.ZipFile('candidate.zip') as z:
+              assert set(z.namelist()) == expected
+              z.extractall('candidate')
+          PY
+      - name: Check release payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd candidate
+          sha256sum -c SHA256SUMS.txt
+          python - <<'PY'
+          import json, pathlib, hashlib, ast
+          p = pathlib.Path('activity_scanner.py').read_bytes()
+          p = p.replace(b'\r\n', b'\n')  # Windows checkout may use CRLF
+          assert hashlib.sha1(b'blob '+str(len(p)).encode()+b'\0'+p).hexdigest() == '9055947af4854fdfd7d293bb92ebc1eae46f6be9'
+          ast.parse(p)
+          r = json.loads(pathlib.Path('result.json').read_text(encoding='utf-8-sig'))
+          assert r['version'] == '0.296.11'
+          assert all(r.get(k) is True for k in ('ok','frozen','stocks','crypto','finviz','unknown_rejected','missing_rejected','helper_no_args_rejected'))
+          assert pathlib.Path('ActivityScanner.exe').read_bytes()[:2] == b'MZ'
+          PY
+      - name: Publish test prerelease only
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.296.11 >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets."
+            exit 1
+          fi
+          gh release create v0.296.11 candidate/ActivityScanner.exe candidate/activity_scanner.py candidate/SHA256SUMS.txt candidate/result.json --target d54a29cd277691a9d31c04f178e54496070ed6e0 --title 'Activity Scanner v0.296.11' --notes 'TEST ONLY: version-only candidate for isolated updater validation. Automated startup routing tests passed. Not yet manually approved. Production update manifest remains unchanged.' --prerelease --latest=false
+          gh release view v0.296.11 --json url,tagName,assets,isDraft
+
+      - name: Create isolated Windows test manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, pathlib, base64, os, subprocess
+          repo = os.environ['GH_REPO']
+          payload = pathlib.Path('candidate/ActivityScanner.exe').read_bytes()
+          digest = hashlib.sha256(payload).hexdigest()
+          release = json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/tags/v0.296.11']))
+          assert release['prerelease'] and not release['draft']
+          assert any(a['name']=='ActivityScanner.exe' and a['digest']=='sha256:'+digest for a in release['assets'])
+          manifest = {'version':'0.296.11','notes':'Изолированный тест обновления EXE.','python':None,'windows':{'url':f'https://github.com/{repo}/releases/download/v0.296.11/ActivityScanner.exe','sha256':digest}}
+          content = base64.b64encode((json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()).decode()
+          subprocess.run(['gh','api','--method','PUT',f'repos/{repo}/contents/version-test.json','-f','message=Create isolated updater test channel','-f','content='+content,'-f','branch=main'],check=True)
+          PY
+  build-isolated-client:
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b62d7b986714b39545073d3c6395bb8dea31605
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select isolated test channel only
+        shell: python
+        run: |
+          import pathlib, hashlib
+          p = pathlib.Path("activity_scanner.py")
+          source = p.read_bytes().replace(b"\r\n", b"\n")
+          assert hashlib.sha1(b"blob "+str(len(source)).encode()+b"\0"+source).hexdigest() == "89d34dcb743e9106ab5d14795596b15c4439138b"
+          assert source.count(b"/main/version.json") == 1
+          p.write_bytes(source.replace(b"/main/version.json", b"/main/version-test.json", 1))
+      - name: Validate source
+        shell: python
+        run: |
+          import ast, pathlib
+          p = pathlib.Path("activity_scanner.py")
+          tree = ast.parse(p.read_bytes())
+          version = next(n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in n.targets))
+          assert tuple(map(int, version.split("."))) >= (0, 296, 9), "Withdrawn or unverified version"
+          print(version)
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller websocket-client pywebview moomoo-api tzdata
+          python -m pip freeze
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          $v = python -c "import ast,pathlib; m=ast.parse(pathlib.Path('activity_scanner.py').read_bytes()); print(next(n.value.value for n in m.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='APP_VERSION' for t in n.targets)))"
+          $parts = $v.Split('.')
+          $num = '(' + ($parts -join ',') + ',0)'
+          $info = "VSVersionInfo(ffi=FixedFileInfo(filevers=$num, prodvers=$num, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0,0)), kids=[StringFileInfo([StringTable('040904B0',[StringStruct('CompanyName','Activity Scanner'),StringStruct('FileDescription','Activity Scanner'),StringStruct('FileVersion','$v'),StringStruct('ProductVersion','$v'),StringStruct('OriginalFilename','ActivityScanner.exe')])]),VarFileInfo([VarStruct('Translation',[1033,1200])])])"
+          Set-Content -Path version_info.txt -Value $info -Encoding utf8NoBOM
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name ActivityScanner --version-file version_info.txt --collect-all webview --collect-all moomoo --collect-all tzdata --collect-all websocket --collect-all clr_loader --collect-all pythonnet --hidden-import clr --hidden-import webview.platforms.edgechromium activity_scanner.py
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+
+      - name: Verify frozen startup routing and termination
+        shell: python
+        run: |
+          import ast, json, os, pathlib, subprocess, time
+          source = pathlib.Path("activity_scanner.py")
+          tree = ast.parse(source.read_bytes())
+          version = next(n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "APP_VERSION" for t in n.targets))
+          exe = pathlib.Path("dist/ActivityScanner.exe").resolve()
+          report = pathlib.Path("dist/result.json").resolve()
+          env = os.environ.copy()
+          env.pop("ACTIVITY_SCANNER_HELPER", None)
+          env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+          subprocess.run([str(exe), "--build-self-test", str(report)], env=env, check=True, timeout=90)
+          result = json.loads(report.read_text(encoding="utf-8"))
+          assert result["version"] == version
+          for key in ("frozen", "stocks", "crypto", "finviz", "unknown_rejected", "missing_rejected", "helper_no_args_rejected", "ok"):
+              assert result.get(key) is True, key
+          env["ACTIVITY_SCANNER_HELPER"] = "1"
+          for args in ([], ["--unknown-argument"], ["--tv-helper"]):
+              p = subprocess.run([str(exe), *args], env=env, timeout=60)
+              assert p.returncode == 2, (args, p.returncode)
+          time.sleep(5)
+          check = subprocess.run(["powershell", "-NoProfile", "-Command", "if (Get-Process ActivityScanner -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"], check=True, timeout=15)
+          print(result)
+
+      - name: Package verified candidate
+        shell: python
+        run: |
+          import pathlib, hashlib, shutil
+          d = pathlib.Path("dist")
+          shutil.copy2("activity_scanner.py", d / "activity_scanner.py")
+          paths = [d / "ActivityScanner.exe", d / "activity_scanner.py"]
+          (d / "SHA256SUMS.txt").write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest() + "  " + p.name + "\n" for p in paths), encoding="utf-8")
+
+      - name: Upload isolated test client
+        uses: actions/upload-artifact@v4
+        with:
+          name: ActivityScanner-v029610-isolated-updater-test
+          path: |
+            dist/ActivityScanner.exe
+            dist/activity_scanner.py
+            dist/result.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
