@@ -1,9 +1,12 @@
 {
-  "version": "0.296.9",
-  "notes": "Стабильная версия: исправлены повторный запуск процессов, завершение Moomoo OpenD и загрузка обоих окон Finviz. Windows EXE устанавливается вручную из релиза; автообновление EXE временно отключено до отдельной проверки. EXE v0.296.4 и v0.296.5 отозваны.",
+  "version": "0.296.11",
+  "notes": "Стабильная версия. Исправлен запуск и закрытие программы, Watchlist открыт по умолчанию. Обновлятор проверен при переходе с v0.296.10. Для EXE v0.296.9 и старше: нажмите «Нет» и установите новую версию вручную, старый обновлятор не проверен.",
   "python": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.9/activity_scanner.py",
-    "sha256": "6d1e1627cee69b95fc27b6fdf986735c144b1e1fa5820f6f4b897d097995bcb3"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.11/activity_scanner.py",
+    "sha256": "05446560a230ce31d2be0bc987aac50eac7b1ab76b1473b258ad1ba713867ac7"
   },
-  "windows": null
+  "windows": {
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.11/ActivityScanner.exe",
+    "sha256": "cb593a740b244a816183eec48da59bb5812f59a4fe6f27c1b4e85072f656f93e"
+  }
 }
