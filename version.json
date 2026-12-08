@@ -1,9 +1,9 @@
 {
-  "version": "0.296.5",
-  "notes": "Windows EXE v0.296.4 и v0.296.5 отозваны из канала обновления из-за повторного запуска процессов. Не запускайте эти EXE. Python-канал оставлен.",
+  "version": "0.296.9",
+  "notes": "Стабильная версия: исправлены повторный запуск процессов, завершение Moomoo OpenD и загрузка обоих окон Finviz. Windows EXE устанавливается вручную из релиза; автообновление EXE временно отключено до отдельной проверки. EXE v0.296.4 и v0.296.5 отозваны.",
   "python": {
-    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.5/activity_scanner.py",
-    "sha256": "3e47500a9fa5c78427dc5d083dc27ff6fff97210095a1a99dd8e4dddca05485e"
+    "url": "https://github.com/Xlst888/ActivityScanner-Releases/releases/download/v0.296.9/activity_scanner.py",
+    "sha256": "6d1e1627cee69b95fc27b6fdf986735c144b1e1fa5820f6f4b897d097995bcb3"
   },
   "windows": null
 }
