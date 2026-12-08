@@ -61,6 +61,7 @@ jobs:
           python - <<'PY'
           import json, pathlib, hashlib, ast
           p = pathlib.Path('activity_scanner.py').read_bytes()
+          p = p.replace(b'\r\n', b'\n')  # Windows checkout may use CRLF
           assert hashlib.sha1(b'blob '+str(len(p)).encode()+b'\0'+p).hexdigest() == 'd9e2f703d7490e5f0b049a62155dba58dff43c52'
           ast.parse(p)
           r = json.loads(pathlib.Path('result.json').read_text(encoding='utf-8-sig'))
